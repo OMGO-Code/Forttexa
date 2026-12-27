@@ -16,11 +16,50 @@ Fortexa exposes lightweight, Prometheus-compatible metrics for every API route. 
 
 The `/ops` page in the app renders the same snapshot for human operators.
 
+### Recent route errors
+
+The JSON snapshot also includes `recent`, a 60-second window divided into one-second buckets. Series are normalized by route, method and HTTP response class (`2xx`, `3xx`, `4xx`, `5xx`, or `other`) and are capped at 200 series.
+
+Reproducible example (injectable clock):
+
+```ts
+recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 10, now: () => 1_000 });
+recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 500, durationMs: 20, now: () => 1_100 });
+getMetricsSnapshot(() => 1_100).recent;
+// [{ route: "/api/decision", method: "POST", responseClass: "2xx", count: 1, errors: 0, errorRate: 0, windowMs: 60000 },
+//  { route: "/api/decision", method: "POST", responseClass: "5xx", count: 1, errors: 1, errorRate: 1, windowMs: 60000 }]
+```
+
+Expired series are removed. When the window is empty, the dashboard shows a no-traffic message.
+
 ### Auth
 
 Both `/api/metrics` variants require an **operator** session. Fortexa uses an HMAC-signed cookie named `fortexa_session`, set when a wallet signs in via `POST /api/auth/login`.
 
 For local development (when `FORTEXA_OPERATOR_WALLETS` is unset), any valid-format Stellar public key resolves to the operator role. In production, set `FORTEXA_OPERATOR_WALLETS` to the comma-separated list of operator wallet keys.
+
+### Unresolved submit leases
+
+`GET /api/ops/submit-leases` (operator session) aggregates in-flight submission idempotency leases into three counts:
+
+| Field | Meaning |
+| --- | --- |
+| `active` | In-flight claim whose lease is still live |
+| `expired` | In-flight claim whose lease lapsed, so the submitter never settled |
+| `unknownExpiry` | In-flight claim with no usable lease timestamp |
+
+One reference timestamp classifies every row and is returned as `collectedAt`, so the three buckets always describe the same instant. The endpoint is read-only: it never claims a key, runs cleanup, or rewrites a stored record, and it counts across both storage paths (Postgres and the JSON file store). The body contains only the counts and `collectedAt`; idempotency keys, request hashes, stored results, and individual lease rows never leave the server.
+
+    curl -s --cookie "fortexa_session=$SESSION" \
+      http://localhost:3000/api/ops/submit-leases
+
+Expected output:
+
+```json
+{ "active": 2, "expired": 1, "unknownExpiry": 0, "collectedAt": "2026-06-01T12:00:00.000Z" }
+```
+
+The `/ops` dashboard renders the same numbers in a refreshable panel with loading and unavailable states.
 
 ---
 
@@ -41,6 +80,9 @@ Metric names and label keys are enforced by an allowlist at export time (`ALLOWE
 | `fortexa_decisions_denied_total` | counter | Rolled up: decisions that stopped the action (`REQUIRE_APPROVAL` + `BLOCK`) |
 | `fortexa_rate_limit_rejections_total` | counter | Requests the rate limiter rejected with HTTP 429 |
 | `fortexa_stellar_submit_failures_total` | counter | Rolled up: submissions that did not settle on-chain (everything except `success` and `idempotency_replay`) |
+| `fortexa_storage_operations_total` | counter | Audit and policy storage reads/writes by fixed store and operation |
+| `fortexa_storage_operation_failures_total` | counter | Failed audit and policy storage operations |
+| `fortexa_storage_operation_duration_ms_bucket` | histogram | Bounded latency buckets for audit and policy reads/writes |
 
 The four rolled-up counters are the same numbers the ops dashboard renders. They are
 derived from in-process counters only (never from a scan of the audit table) and are
@@ -93,6 +135,19 @@ that loads the Ops tab calls `getMetricsSnapshot()` and passes the result to
 `src/components/ops-dashboard.tsx`, so the screen and this body cannot drift.
 
 ---
+
+Storage metrics use only the fixed `store` labels (`audit`, `policy`) and
+`operation` labels (`read`, `write`). Latency buckets are process-local counters
+with boundaries at 1, 5, 10, 50, 100, 500, and 1,000 ms; the final bucket is
+`+Inf`. No user, action, policy, or request data is attached to these metrics.
+
+Example:
+
+```
+fortexa_storage_operations_total{store="audit",operation="read"} 42
+fortexa_storage_operation_failures_total{store="audit",operation="read"} 1
+fortexa_storage_operation_duration_ms_bucket{store="audit",operation="read",le="10"} 37
+```
 
 ## Prometheus scrape config
 
@@ -282,6 +337,7 @@ Panels:
 For operators who don't want to wire up Prometheus, the `/ops` page renders the same snapshot:
 
 - Allowed / denied / rate-limited / submit-failure counters, read straight off the metrics snapshot
+- Per-store audit and policy read/write latency ranges, sample counts, failures, and fixed latency buckets
 - Service health (from `/api/health`)
 - Total requests / error rate / signed tx count
 - Top routes and rolling trend

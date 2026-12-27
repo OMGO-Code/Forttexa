@@ -3,9 +3,21 @@ import { randomUUID } from "node:crypto";
 
 import { GENESIS_HASH, computeEntryHash, verifyHashChain } from "@/lib/audit/hash-chain";
 import type { AuditPagination } from "@/lib/audit/pagination";
+import type { AuditWindow } from "@/lib/audit/decision-summary";
+import {
+  buildAnalyzerAvailabilitySummary,
+  DEFAULT_ANALYZER_AVAILABILITY_WINDOW,
+  type AnalyzerAvailabilitySummary,
+} from "@/lib/ops/analyzer-availability";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
+import { measureStorageOperation } from "@/lib/observability/storage-metrics";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
 import type { ContainedStorePath } from "@/lib/storage/paths";
+import {
+  compareSpendingWindows,
+  type SpendingComparison,
+  type SpendingComparisonOptions,
+} from "@/lib/audit/spending-comparison";
 import type { AuditEntry, DailyUsage, DecisionType } from "@/lib/types/domain";
 
 type AuditStoreFile = {
@@ -14,6 +26,7 @@ type AuditStoreFile = {
 };
 
 export const AUDIT_EXPORT_MAX_ROWS = 10000;
+export const AUDIT_EXPORT_PAGE_SIZE = 250;
 const AUDIT_STORE_FILE_NAME = "audit.json";
 
 export type AuditFilter = {
@@ -22,6 +35,16 @@ export type AuditFilter = {
   decision?: string;
   domain?: string;
   actionId?: string;
+};
+
+export type AuditExportSnapshot = {
+  upperBound: number;
+  totalRows: number;
+};
+
+export type AuditExportPageEntry = {
+  sequence: number;
+  entry: AuditEntry;
 };
 
 const VALID_DECISIONS: DecisionType[] = [
@@ -102,12 +125,17 @@ export function verifyAndRedactExport(
     a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0,
   );
 
-  const verification = verifyHashChain(ordered);
-  if (!verification.valid) {
+  const isValid = verifyHashChain(
+    ordered.map((entry) => ({
+      hash: entry.entryHash ?? "",
+      previousHash: entry.previousHash ?? GENESIS_HASH,
+    })),
+  );
+  if (!isValid) {
     return {
       ok: false,
       code: "CHAIN_INVALID",
-      error: verification.reason ?? "Audit hash chain failed verification.",
+      error: "Audit hash chain failed verification.",
     };
   }
 
@@ -202,12 +230,189 @@ function nextAuditTimestamp(timestamp: string, previousTimestamp?: string) {
   return new Date(Math.max(requested, previous + 1)).toISOString();
 }
 
-export async function getAuditEntryById(userId: string, entryId: string) {
-  const entries = await listAuditEntries(userId);
-  return entries.find((entry) => entry.id === entryId);
+/**
+ * Single-record lookup scoped to the owner. `user_id` is always part of the
+ * query, so a record belonging to another account is indistinguishable from a
+ * record that does not exist.
+ */
+export async function getAuditEntryForUser(
+  userId: string,
+  entryId: string,
+): Promise<AuditEntry | null> {
+  if (!userId || !entryId) return null;
+
+  return measureStorageOperation("audit", "read", async () => {
+    const db = await runWithDatabase("getAuditEntryForUser", async (pool) => {
+      const result = await pool.query<{ payload: AuditEntry }>(
+        `
+        SELECT payload
+        FROM fortexa_audit_entries
+        WHERE user_id = $1 AND id = $2
+        LIMIT 1
+      `,
+        [userId, entryId],
+      );
+
+      return result.rows[0]?.payload ?? null;
+    });
+
+    if (db.available) {
+      return db.value;
+    }
+
+    const store = await readStore();
+    return (store.auditByUser[userId] ?? []).find((entry) => entry.id === entryId) ?? null;
+  });
 }
 
-export async function listAuditEntries(
+export async function getAuditEntryById(userId: string, entryId: string) {
+  return (await getAuditEntryForUser(userId, entryId)) ?? undefined;
+}
+
+const AUDIT_EXPORT_FILTER_SQL = `
+  AND ($2::timestamptz IS NULL OR timestamp >= $2::timestamptz)
+  AND ($3::timestamptz IS NULL OR timestamp <= $3::timestamptz)
+  AND ($4::text IS NULL OR payload->>'decision' = $4)
+  AND ($5::text IS NULL OR lower(payload #>> '{action,domain}') LIKE '%' || lower($5) || '%')
+  AND ($6::text IS NULL OR lower(payload #>> '{action,id}') LIKE '%' || lower($6) || '%')
+`;
+
+function auditFilterParams(userId: string, filter?: AuditFilter) {
+  return [
+    userId,
+    filter?.from ?? null,
+    filter?.to ?? null,
+    filter?.decision ?? null,
+    filter?.domain ?? null,
+    filter?.actionId ?? null,
+  ];
+}
+
+export async function getAuditExportSnapshot(
+  userId: string,
+  filter?: AuditFilter,
+): Promise<AuditExportSnapshot> {
+  return measureStorageOperation("audit", "read", async () => {
+    const db = await runWithDatabase("getAuditExportSnapshot", async (pool) => {
+      const result = await pool.query<{ upper_bound: string; total_rows: string }>(
+        `
+          SELECT
+            COALESCE(MAX(chain_sequence), 0)::text AS upper_bound,
+            COUNT(*) FILTER (WHERE
+              ($2::timestamptz IS NULL OR timestamp >= $2::timestamptz)
+              AND ($3::timestamptz IS NULL OR timestamp <= $3::timestamptz)
+              AND ($4::text IS NULL OR payload->>'decision' = $4)
+              AND ($5::text IS NULL OR lower(payload #>> '{action,domain}') LIKE '%' || lower($5) || '%')
+              AND ($6::text IS NULL OR lower(payload #>> '{action,id}') LIKE '%' || lower($6) || '%')
+            )::text AS total_rows
+          FROM fortexa_audit_entries
+          WHERE user_id = $1
+        `,
+        auditFilterParams(userId, filter),
+      );
+      return {
+        upperBound: Number(result.rows[0]?.upper_bound ?? 0),
+        totalRows: Number(result.rows[0]?.total_rows ?? 0),
+      };
+    });
+
+    if (db.available) return db.value;
+
+    const store = await readStore();
+    const entries = store.auditByUser[userId] ?? [];
+    return {
+      upperBound: entries.length,
+      totalRows: applyFilter(entries, filter).length,
+    };
+  });
+}
+
+export async function listAuditExportPage(
+  userId: string,
+  filter: AuditFilter | undefined,
+  afterSequence: number,
+  upperBound: number,
+  limit: number,
+): Promise<AuditExportPageEntry[]> {
+  return measureStorageOperation("audit", "read", async () => {
+    const db = await runWithDatabase("listAuditExportPage", async (pool) => {
+      const result = await pool.query<{ chain_sequence: string; payload: AuditEntry }>(
+        `
+          SELECT chain_sequence, payload
+          FROM fortexa_audit_entries
+          WHERE user_id = $1
+            AND chain_sequence > $7
+            AND chain_sequence <= $8
+            ${AUDIT_EXPORT_FILTER_SQL}
+          ORDER BY chain_sequence ASC
+          LIMIT $9
+        `,
+        [...auditFilterParams(userId, filter), afterSequence, upperBound, limit],
+      );
+      return result.rows.map((row) => ({
+        sequence: Number(row.chain_sequence),
+        entry: row.payload,
+      }));
+    });
+
+    if (db.available) return db.value;
+
+    const store = await readStore();
+    return (store.auditByUser[userId] ?? [])
+      .slice(0, upperBound)
+      .map((entry, index) => ({ sequence: index + 1, entry }))
+      .filter(({ sequence, entry }) =>
+        sequence > afterSequence && applyFilter([entry], filter).length > 0,
+      )
+      .slice(0, limit);
+  });
+}
+
+/**
+ * Loads a small set of entries for one authenticated user only. Missing ids
+ * resolve to null so callers cannot tell a deleted record from another
+ * account's record.
+ */
+export async function getAuditEntriesByIds(
+  userId: string,
+  entryIds: string[],
+): Promise<Array<AuditEntry | null>> {
+  const entries = await listAuditEntries(userId);
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  return entryIds.map((entryId) => byId.get(entryId) ?? null);
+}
+
+/**
+ * Operator-facing analyzer availability summary over a bounded window.
+ * Reads audit entries across users only to produce aggregate bucket counts;
+ * it never returns ids, users, actions or payment payloads.
+ */
+export async function getAnalyzerAvailabilitySummary(options: {
+  windowMinutes?: number;
+  now?: Date | string | number;
+  bucketCount?: number;
+} = {}): Promise<AnalyzerAvailabilitySummary> {
+  const windowMinutes = options.windowMinutes ?? DEFAULT_ANALYZER_AVAILABILITY_WINDOW;
+  const endDate = options.now instanceof Date
+    ? new Date(options.now.getTime())
+    : new Date(options.now ?? Date.now());
+  if (!Number.isFinite(endDate.getTime())) {
+    throw new Error("now must be a valid date.");
+  }
+
+  const start = new Date(endDate.getTime() - windowMinutes * 60_000).toISOString();
+  const end = endDate.toISOString();
+  const entriesByUser = await listAllAuditEntriesByUser({ from: start, to: end });
+  const entries = Object.values(entriesByUser).flat();
+
+  return buildAnalyzerAvailabilitySummary(entries, {
+    now: endDate,
+    windowMinutes,
+    bucketCount: options.bucketCount,
+  });
+}
+
+async function listAuditEntriesCore(
   userId: string,
   filter?: AuditFilter,
   pagination?: AuditPagination,
@@ -255,7 +460,116 @@ export async function listAuditEntries(
     : filtered;
 }
 
-export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
+export function listAuditEntries(
+  userId: string,
+  filter?: AuditFilter,
+  pagination?: AuditPagination,
+) {
+  return measureStorageOperation("audit", "read", () =>
+    listAuditEntriesCore(userId, filter, pagination),
+  );
+}
+
+/** Read only the signed-in user's entries in a validated, bounded UTC day window. */
+export async function listAuditEntriesInWindow(userId: string, window: AuditWindow): Promise<AuditEntry[]> {
+  return measureStorageOperation("audit", "read", async () => {
+    const db = await runWithDatabase("listAuditEntriesInWindow", async (pool) => {
+      const result = await pool.query<{ payload: AuditEntry }>(
+        `SELECT payload FROM fortexa_audit_entries
+       WHERE user_id = $1 AND timestamp >= $2::timestamptz AND timestamp < $3::timestamptz
+       ORDER BY timestamp DESC, chain_sequence DESC`,
+        [userId, window.start, window.endExclusive],
+      );
+      return result.rows.map((row) => row.payload);
+    });
+    if (db.available) return db.value;
+
+    const store = await readStore();
+    return (store.auditByUser[userId] ?? [])
+      .filter((entry) => entry.timestamp >= window.start && entry.timestamp < window.endExclusive)
+      .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  });
+}
+
+export const RELATED_TRIGGER_CODE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * Related decisions by policy trigger (#87): other audit entries for the same
+ * user whose `triggeredPolicies` contains the exact trigger code.
+ *
+ * Exact element match only — `LIMIT` must not match `LIMIT_EXCEEDED`, and a
+ * code that appears only in `riskFindings` never matches. The database and
+ * file implementations apply the same filtering and ordering (timestamp
+ * descending, id descending as the tiebreak) and the same bounded
+ * pagination, so a page means the same thing on either store.
+ */
+export function entryMatchesTrigger(entry: AuditEntry, triggerCode: string): boolean {
+  return (
+    Array.isArray(entry.triggeredPolicies) &&
+    entry.triggeredPolicies.some((code) => code === triggerCode)
+  );
+}
+
+function compareRelatedEntries(a: AuditEntry, b: AuditEntry): number {
+  if (a.timestamp !== b.timestamp) return a.timestamp < b.timestamp ? 1 : -1;
+  if (a.id !== b.id) return a.id < b.id ? 1 : -1;
+  return 0;
+}
+
+export async function listRelatedAuditEntries(
+  userId: string,
+  triggerCode: string,
+  pagination: AuditPagination,
+  options: { excludeEntryId?: string } = {},
+): Promise<AuditEntry[]> {
+  const excludeEntryId = options.excludeEntryId ?? null;
+  return measureStorageOperation("audit", "read", async () => {
+    const db = await runWithDatabase("listRelatedAuditEntries", async (pool) => {
+      const result = await pool.query<{ payload: AuditEntry }>(
+        `
+        SELECT payload
+        FROM fortexa_audit_entries
+        WHERE user_id = $1
+          AND payload -> 'triggeredPolicies' @> jsonb_build_array($2::text)
+          AND ($3::text IS NULL OR id <> $3)
+        ORDER BY timestamp DESC, id DESC
+        LIMIT $4 OFFSET $5
+      `,
+        [userId, triggerCode, excludeEntryId, pagination.limit, pagination.offset],
+      );
+      return result.rows.map((row) => row.payload);
+    });
+
+    if (db.available) {
+      return db.value;
+    }
+
+    const store = await readStore();
+    const entries = store.auditByUser[userId] ?? [];
+    return entries
+      .filter(
+        (entry) =>
+          entryMatchesTrigger(entry, triggerCode) &&
+          (excludeEntryId === null || entry.id !== excludeEntryId),
+      )
+      .sort(compareRelatedEntries)
+      .slice(pagination.offset, pagination.offset + pagination.limit);
+  });
+}
+
+/**
+ * Server-side spending comparison for one account across two equal adjacent
+ * UTC windows. Reads only the supplied user's entries so accounts never mix.
+ */
+export async function getSpendingComparison(
+  userId: string,
+  options: SpendingComparisonOptions = {},
+): Promise<SpendingComparison> {
+  const entries = await listAuditEntries(userId);
+  return compareSpendingWindows(entries, options);
+}
+
+async function listAllAuditEntriesByUserCore(filter?: AuditFilter) {
   const db = await runWithDatabase(
     "listAllAuditEntriesByUser",
     async (pool) => {
@@ -304,7 +618,35 @@ export async function listAllAuditEntriesByUser(filter?: AuditFilter) {
   return result;
 }
 
-export async function appendAuditEntry(userId: string, entry: AuditEntry) {
+export async function countAuditEntriesWithStellarTxHash(): Promise<number> {
+  return measureStorageOperation("audit", "read", async () => {
+    const db = await runWithDatabase(
+      "countAuditEntriesWithStellarTxHash",
+      async (pool) => {
+        const result = await pool.query<{ count: string | number }>(
+          `
+        SELECT COUNT(*) AS count
+        FROM fortexa_audit_entries
+        WHERE NULLIF(payload ->> 'stellarTxHash', '') IS NOT NULL
+      `,
+        );
+        return Number(result.rows[0]?.count ?? 0);
+      },
+    );
+
+    if (db.available) {
+      return db.value;
+    }
+
+    const store = await readStore();
+    return Object.values(store.auditByUser).reduce(
+      (count, entries) => count + entries.filter((entry) => Boolean(entry.stellarTxHash)).length,
+      0,
+    );
+  });
+}
+
+async function appendAuditEntryCore(userId: string, entry: AuditEntry) {
   const db = await runWithDatabaseStrict("appendAuditEntry", async (pool) => {
     const client = await pool.connect();
     try {
@@ -369,7 +711,7 @@ export async function appendAuditEntry(userId: string, entry: AuditEntry) {
   });
 }
 
-export async function getDailyUsage(userId: string) {
+async function getDailyUsageCore(userId: string) {
   const db = await runWithDatabase("getDailyUsage", async (pool) => {
     const result = await pool.query<{
       spent_xlm: number;
@@ -412,7 +754,7 @@ export async function getDailyUsage(userId: string) {
   );
 }
 
-export async function consumeUsage(userId: string, amountXLM: number) {
+async function consumeUsageCore(userId: string, amountXLM: number) {
   const db = await runWithDatabase("consumeUsage", async (pool) => {
     const current = await pool.query<{
       spent_xlm: number;
@@ -465,7 +807,7 @@ export async function consumeUsage(userId: string, amountXLM: number) {
   });
 }
 
-export async function resetAuditState(userId: string) {
+async function resetAuditStateCore(userId: string) {
   const db = await runWithDatabase("resetAuditState", async (pool) => {
     await pool.query("DELETE FROM fortexa_audit_entries WHERE user_id = $1", [
       userId,
@@ -497,4 +839,30 @@ export async function resetAuditState(userId: string) {
     };
     await writeStore(store);
   });
+}
+
+export function listAllAuditEntriesByUser(filter?: AuditFilter) {
+  return measureStorageOperation("audit", "read", () =>
+    listAllAuditEntriesByUserCore(filter),
+  );
+}
+
+export function appendAuditEntry(userId: string, entry: AuditEntry) {
+  return measureStorageOperation("audit", "write", () =>
+    appendAuditEntryCore(userId, entry),
+  );
+}
+
+export function getDailyUsage(userId: string) {
+  return measureStorageOperation("audit", "read", () => getDailyUsageCore(userId));
+}
+
+export function consumeUsage(userId: string, amountXLM: number) {
+  return measureStorageOperation("audit", "write", () =>
+    consumeUsageCore(userId, amountXLM),
+  );
+}
+
+export function resetAuditState(userId: string) {
+  return measureStorageOperation("audit", "write", () => resetAuditStateCore(userId));
 }

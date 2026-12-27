@@ -31,10 +31,28 @@ import {
   resetMetrics,
   toPrometheusText,
 } from "@/lib/observability/metrics";
+import { measureStorageOperation } from "@/lib/observability/storage-metrics";
 
 describe("observability metrics", () => {
   beforeEach(() => {
     resetMetrics();
+  });
+
+  it("rolls recent error buckets over an injected clock and distinguishes idle windows", () => {
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 1, now: () => 1_000 });
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 500, durationMs: 1, now: () => 1_100 });
+    expect(getMetricsSnapshot(() => 61_000).recent).toEqual([]);
+
+    recordApiMetric({ route: "/api/decision", method: "POST", statusCode: 200, durationMs: 1, now: () => 62_000 });
+    const rows = getMetricsSnapshot(() => 62_000).recent;
+    expect(rows).toContainEqual(expect.objectContaining({ responseClass: "2xx", count: 1, errors: 0, errorRate: 0 }));
+  });
+
+  it("keeps mixed response classes and recent series cardinality fixed", () => {
+    for (let i = 0; i < MAX_CARDINALITY + 20; i += 1) {
+      recordApiMetric({ route: `/attack/${i}`, method: `METHOD${i}`, statusCode: i % 2 ? 404 : 200, durationMs: 1 });
+    }
+    expect(getMetricsSnapshot().recent.length).toBeLessThanOrEqual(MAX_CARDINALITY);
   });
 
   it("tracks request counters and error rate", () => {
@@ -58,6 +76,28 @@ describe("observability metrics", () => {
 
     expect(output).toContain("fortexa_requests_total");
     expect(output).toContain('route="/api/policy"');
+  });
+
+  it("exposes low-cardinality storage histograms in JSON and Prometheus", async () => {
+    await measureStorageOperation(
+      "audit",
+      "read",
+      async () => undefined,
+      (() => {
+        const times = [1, 4];
+        return () => times.shift()!;
+      })(),
+    );
+
+    const snapshot = getMetricsSnapshot();
+    const auditRead = snapshot.storage.stores[0]!.operations.read;
+    expect(auditRead.sampleCount).toBe(1);
+    expect(auditRead.latencyBuckets[1]?.count).toBe(1);
+
+    const output = toPrometheusText();
+    expect(output).toContain('fortexa_storage_operations_total{store="audit",operation="read"} 1');
+    expect(output).toContain('fortexa_storage_operation_duration_ms_bucket{store="audit",operation="read",le="10"} 1');
+    expect(output).toContain("# TYPE fortexa_storage_operation_duration_ms_bucket histogram");
   });
 
   it("increments decision outcome counters (success path)", () => {
@@ -446,7 +486,7 @@ describe("observability metrics", () => {
             return line.split(" ")[2];
           }
           if (line.startsWith("fortexa_")) {
-            return line.split("{")[0];
+            return line.split("{")[0].split(" ")[0];
           }
           return null;
         })
@@ -528,7 +568,15 @@ describe("observability metrics", () => {
     });
 
     it("exposes only the documented label key set", () => {
-      expect([...ALLOWED_LABEL_KEYS].sort()).toEqual(["method", "outcome", "result", "route"]);
+      expect([...ALLOWED_LABEL_KEYS].sort()).toEqual([
+        "le",
+        "method",
+        "operation",
+        "outcome",
+        "result",
+        "route",
+        "store",
+      ]);
     });
   });
 

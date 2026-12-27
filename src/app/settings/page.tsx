@@ -4,11 +4,12 @@ import { ActivityTimeline } from "@/components/activity-timeline";
 import { OpsDashboard } from "@/components/ops-dashboard";
 import { PolicyEditor } from "@/components/policy-editor";
 import { ScenariosCatalog } from "@/components/scenarios-catalog";
-import { evaluateScenarioCatalog } from "@/lib/scenarios/evaluate";
+import { evaluateAvailableScenarios } from "@/lib/scenarios/evaluate";
 import { TabNav, type TabItem } from "@/components/ui/tab-nav";
 import { WalletStatusCard } from "@/components/wallet-status-card";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
 import { getMetricsSnapshot } from "@/lib/observability/metrics";
+import { getStellarNetworkFingerprint, resolveStellarNetworkConfig } from "@/lib/stellar/network-config";
 import { listAuditEntries } from "@/lib/storage/audit-store";
 
 const tabs: TabItem[] = [
@@ -26,6 +27,7 @@ export default async function SettingsPage({
 }) {
   const { tab = "policies" } = await searchParams;
   const activeTab = tabs.some((t) => t.id === tab) ? tab : "policies";
+  const network = resolveStellarNetworkConfig();
 
   const cookieStore = await cookies();
   const sessionToken = cookieStore.get(AUTH_COOKIE_KEY)?.value;
@@ -33,7 +35,7 @@ export default async function SettingsPage({
   const userId = session?.userId;
   const entries = userId ? await listAuditEntries(userId) : [];
   const scenarioEvaluations =
-    activeTab === "scenarios" ? await evaluateScenarioCatalog() : [];
+    activeTab === "scenarios" ? await evaluateAvailableScenarios() : [];
 
   // Ops dashboard loader: read the in-process metrics snapshot directly so the
   // screen renders the same counters the `/api/metrics` scrape exports.
@@ -45,18 +47,21 @@ export default async function SettingsPage({
 
       <section className="surface-elevated p-6" aria-label="Server network configuration">
         <h2 className="text-lg font-semibold">Server network</h2>
-        <p className="mt-2 text-sm">Network: {inferStellarNetworkProfile(horizonUrl)}</p>
-        <p className="text-sm">Network passphrase: {networkPassphrase}</p>
+        <p className="mt-2 text-sm">Network: {network.ok ? network.profile : "invalid"}</p>
+        <p className="text-sm">Network passphrase: {network.ok ? network.networkPassphrase : "unavailable"}</p>
         <p className="text-sm">Configuration valid: {network.ok ? "yes" : "no"}</p>
         {!network.ok ? (
           <p role="alert" className="mt-2 text-sm text-red-400">
-            Network mismatch: server Horizon and passphrase disagree. Saving is disabled.
+            {network.error} Saving is disabled.
           </p>
         ) : null}
       </section>
 
       {activeTab === "policies" ? (
-        <PolicyEditor networkMatches={network.ok} networkFingerprint={getStellarNetworkFingerprint()} />
+        <PolicyEditor
+          networkMatches={network.ok}
+          networkFingerprint={network.ok ? getStellarNetworkFingerprint() : ""}
+        />
       ) : null}
       {activeTab === "wallet" ? (
         <div className="space-y-6">
@@ -79,7 +84,7 @@ export default async function SettingsPage({
           </div>
         </div>
       ) : null}
-      {activeTab === "scenarios" ? <ScenariosCatalog /> : null}
+      {activeTab === "scenarios" ? <ScenariosCatalog evaluations={scenarioEvaluations} /> : null}
       {activeTab === "ops" && opsMetricsSnapshot ? (
         <OpsDashboard initialMetrics={opsMetricsSnapshot} />
       ) : null}

@@ -12,6 +12,7 @@ import {
   recordStellarSubmitResult,
   resetMetrics,
 } from "@/lib/observability/metrics";
+import { measureStorageOperation } from "@/lib/observability/storage-metrics";
 import type { MetricsSnapshot } from "@/lib/observability/metrics";
 
 import { OpsDashboard } from "./ops-dashboard";
@@ -149,6 +150,25 @@ describe("OpsDashboard metrics snapshot counters", () => {
     expect(markup).toContain("Empty snapshot reads as zeroes.");
   });
 
+  it("renders audit and policy latency ranges, sample counts, and failures", async () => {
+    const times = [10, 14];
+    await measureStorageOperation(
+      "audit",
+      "read",
+      async () => undefined,
+      () => times.shift()!,
+    );
+
+    const markup = renderDashboard(getMetricsSnapshot());
+
+    expect(markup).toContain('data-testid="ops-storage-metrics"');
+    expect(markup).toContain("audit store");
+    expect(markup).toContain("Range: 4.0 ms");
+    expect(markup).toContain("samples: 1 · failures: 0");
+    expect(markup).toContain("1-5 ms: 1");
+    expect(markup).toContain("policy store");
+  });
+
   it("renders zeroes when the dashboard is rendered before any snapshot arrives", () => {
     const markup = renderDashboard();
 
@@ -185,9 +205,9 @@ describe("OpsDashboard metrics snapshot counters", () => {
 
     const markup = renderDashboard(getMetricsSnapshot());
 
-    // The signed-tx card is still labelled as coming from the audit export, but
+    // The signed-tx card is still labelled as coming from the audit count, but
     // none of the four counters can be attributed to it.
-    expect(markup).toContain("From audit export");
+    expect(markup).toContain("From operator audit count query — unavailable");
     expect(readCounter(markup, "allow")).toBe("1");
     expect(readCounter(markup, "submit-failures")).toBe("1");
     expect(fetchSpy).not.toHaveBeenCalled();
